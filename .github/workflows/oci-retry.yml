@@ -10,9 +10,9 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  retry-apply:
+  launch-instance:
     runs-on: ubuntu-latest
-    timeout-minutes: 6
+    timeout-minutes: 8
     steps:
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -55,43 +55,63 @@ jobs:
           EOF
           chmod 600 ~/.oci/config
 
-      - name: Retry Resource Manager Apply
+          cat <<'EOF' > ~/.oci/ssh_key.pub
+          ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQCuF121ga6BWtprRrtSaLZ9QH+8Jdrgvt9gFJbETLrr5HyH790LndHqRNxEmMPqQwyLsJ3w0ruGbLFDoESohF11LI1SnT7WLAq3HGEfOpDk3cxI0Z9KwXOYwZgrkClpJ+OfHGdtc2IL9lIgepL5aaJZZD4Q793qrRJyfmv5dr7UMRtX/dgy4VVz5orpGM2ZYENKRq3Ql7nfldllqnBMo0p/8SZl4SmxUVIVmq6AOZm8vN3Dnw2qrn8jgI8aDzan6A0MHmNDX54avgiqypEGiWYUmAco6YKMOaTRCW0Vf2G50ysG8IJsKYNZXzwXFylUFBUs7KHGL6r6CRi9eXp/y+K/ ssh-key-2026-12-30
+          EOF
+
+      - name: Launch bullroom-api (Direct Compute API)
         env:
           OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
-          OCI_STACK_OCID: ${{ secrets.OCI_STACK_OCID }}
           OCI_CLI_SUPPRESS_FILE_PERMISSIONS_WARNING: 'True'
         run: |
           TENANCY_ID=$(printf '%s' "$OCI_TENANCY_OCID" | tr -d '[:space:]"')
-          STACK_ID=$(printf '%s' "$OCI_STACK_OCID" | tr -d '[:space:]"')
 
-          check_vm() {
-            oci compute instance list \
-              --compartment-id "$TENANCY_ID" \
-              --display-name "bullroom-api" \
-              --query "data[?\"lifecycle-state\"!='TERMINATED' && \"lifecycle-state\"!='TERMINATING'].id | [0]" \
-              --raw-output
-          }
+          EXISTING=$(oci compute instance list \
+            --no-retry \
+            --compartment-id "$TENANCY_ID" \
+            --display-name "bullroom-api" \
+            --query "data[?\"lifecycle-state\"!='TERMINATED' && \"lifecycle-state\"!='TERMINATING'].id | [0]" \
+            --raw-output)
 
-          EXISTING=$(check_vm)
           if [ -n "$EXISTING" ] && [ "$EXISTING" != "null" ]; then
             echo "VM already exists ($EXISTING). Disable this workflow in Actions!"
             exit 0
           fi
 
-          echo "No active bullroom-api instance found. Running Apply..."
-          oci resource-manager job create-apply-job \
-            --stack-id "$STACK_ID" \
-            --execution-plan-strategy AUTO_APPROVED \
-            --wait-for-state SUCCEEDED \
-            --wait-for-state FAILED \
-            --wait-interval-seconds 25 \
-            --max-wait-seconds 240 \
-            --query 'data."lifecycle-state"' \
-            --raw-output || true
+          for i in 1 2 3 4; do
+            echo "[$(date -u '+%H:%M:%S UTC')] Attempt $i/4..."
+            if OUT=$(oci compute instance launch \
+              --no-retry \
+              --availability-domain "SjeW:AP-HYDERABAD-1-AD-1" \
+              --compartment-id "$TENANCY_ID" \
+              --display-name "bullroom-api" \
+              --shape "VM.Standard.A1.Flex" \
+              --shape-config '{"ocpus": 1, "memoryInGBs": 2}' \
+              --image-id "ocid1.image.oc1.ap-hyderabad-1.aaaaaaaahanfxvzochplaqwhktvpmxglwbpifqxqyrjtdyipgtcg47gacpva" \
+              --subnet-id "ocid1.subnet.oc1.ap-hyderabad-1.aaaaaaaauyptd32kzijrep6a73fa62uhbate3cgvq6xg4lxopiyieytqkl7a" \
+              --boot-volume-size-in-gbs 50 \
+              --assign-public-ip true \
+              --ssh-authorized-keys-file ~/.oci/ssh_key.pub \
+              --query 'data.id' \
+              --raw-output 2>&1); then
+              echo "SUCCESS! bullroom-api launched: $OUT"
+              exit 0
+            fi
 
-          CREATED=$(check_vm)
-          if [ -n "$CREATED" ] && [ "$CREATED" != "null" ]; then
-            echo "SUCCESS! bullroom-api is provisioned ($CREATED)."
-          else
-            echo "Not provisioned yet. Will retry on next scheduled run."
-          fi
+            if echo "$OUT" | grep -q "Out of host capacity"; then
+              echo "Attempt $i/4: Out of host capacity."
+            elif echo "$OUT" | grep -q "TooManyRequests"; then
+              echo "Attempt $i/4: Rate limited (429). Cooling down until next run."
+              exit 0
+            else
+              echo "Unexpected error:"
+              echo "$OUT"
+              exit 1
+            fi
+
+            if [ "$i" -lt 4 ]; then
+              sleep 90
+            fi
+          done
+
+          echo "Done for this window. Will retry on next scheduled run."
