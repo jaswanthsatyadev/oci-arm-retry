@@ -54,11 +54,34 @@ jobs:
           OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
           OCI_STACK_OCID: ${{ secrets.OCI_STACK_OCID }}
         run: |
+          TENANCY_ID=$(printf '%s' "$OCI_TENANCY_OCID" | tr -d '[:space:]"')
+          STACK_ID=$(printf '%s' "$OCI_STACK_OCID" | tr -d '[:space:]"')
+
           EXISTING=$(oci compute instance list \
-            --compartment-id "$OCI_TENANCY_OCID" \
+            --compartment-id "$TENANCY_ID" \
             --display-name "bullroom-api" \
             --query "data[?\"lifecycle-state\"!='TERMINATED' && \"lifecycle-state\"!='TERMINATING'].id | [0]" \
             --raw-output)
+
+          if [ -n "$EXISTING" ] && [ "$EXISTING" != "null" ]; then
+            echo "VM already exists ($EXISTING). Disable this workflow in Actions!"
+            exit 0
+          fi
+
+          echo "No active bullroom-api instance found. Running Apply..."
+          STATUS=$(oci resource-manager job create-apply-job \
+            --stack-id "$STACK_ID" \
+            --execution-plan-strategy AUTO_APPROVED \
+            --wait-for-state SUCCEEDED \
+            --wait-for-state FAILED \
+            --wait-interval-seconds 20 \
+            --query 'data."lifecycle-state"' \
+            --raw-output 2>&1) || true
+
+          echo "Job output: $STATUS"
+          if echo "$STATUS" | grep -q "SUCCEEDED"; then
+            echo "SUCCESS! bullroom-api is provisioned."
+          fi
 
           if [ -n "$EXISTING" ] && [ "$EXISTING" != "null" ]; then
             echo "VM already exists ($EXISTING). Disable this workflow in Actions!"
